@@ -84,7 +84,7 @@ namespace SlopMod
             GameplayManager gm = GameManager.m_gameplayManager;
             if (gm != null)
             {
-                PlayerController player = gm.GetFirstPlayerControllerByInputID();
+                PlayerController player = GameReflection.FirstPlayerController();
                 if (player != null)
                 {
                     PickableItem item = player.GetPickableItem();
@@ -102,13 +102,35 @@ namespace SlopMod
 
             _active = active;
             _duration = duration > 0.0001f ? duration : 0.4f;
+
+            ThrowTiming.Update();
         }
 
         private void OnGUI()
         {
-            if (!Enabled || !_active) return;
+            if (!Enabled) return;
+
+            bool showResult = ThrowTiming.Last != null && Time.unscaledTime - ThrowTiming.LastShownAt < 3f;
+            if (!_active && !showResult) return;
+
             EnsureStyles();
-            DrawIndicator();
+            if (_active) DrawIndicator();
+            if (showResult) DrawResult();
+        }
+
+        private void DrawResult()
+        {
+            const float width = 400f;
+            Rect box = new Rect((Screen.width - width) * 0.5f, 80f, width, 28f);
+
+            Color previous = GUI.color;
+            GUI.color = new Color(0f, 0f, 0f, 0.68f);
+            GUI.DrawTexture(box, Texture2D.whiteTexture);
+            GUI.color = ThrowTiming.LastWasHit ? BarColor(1f) : BarColor(0f);
+            GUI.Label(new Rect(box.x + 10f, box.y + 4f, width - 20f, 20f),
+                      "Re-throw " + ThrowTiming.Last + "   (in " + ThrowTiming.Hits + " / late " + ThrowTiming.Misses + ")",
+                      _titleStyle);
+            GUI.color = previous;
         }
 
         private static bool IsThrowing(PickableItem item)

@@ -84,6 +84,51 @@ namespace SlopMod
             new CategoryInfo("NPC hitbox",          new Color(1f, 0.45f, 0.1f, 0.35f), true, CharacterHitboxFrequency)
         };
 
+        // --- overlapping-trigger highlight ------------------------------------------------------
+        // Where two "red" trigger volumes share space, the shared volume is drawn as a solid
+        // LIGHT YELLOW patch. Red is the mission-objective category (CompleteMisionTrigger), which is
+        // what the overlapping area triggers in Episode 3 phases 0-2 are.
+        //
+        // The patch is a REAL volume, not a screen-space trick. When both red triggers are boxes, box
+        // A's surface is clipped against box B's six planes and box B's surface against box A's, and
+        // the two clipped surfaces together make up the exact boundary of A cap B. Rotated boxes are
+        // handled (the corners come from the collider's transform), so a red trigger that is a child
+        // of a rotated "parent" (the game's supported setup) works too. A sphere / capsule / terrain
+        // trigger (and a mesh one, which is drawn as its local bounds) has no such cheap exact form, so
+        // those pairs go through an occupancy grid instead - see AppendSampledOverlap().
+        //
+        // Toggled from the toolbox (World tab) and reported in the F1 monitor while triggers are on.
+        //
+        // (One nuance: when two triggers share a face exactly, that face belongs to both boxes and is
+        // therefore emitted (and blended) twice. That is a cosmetic difference on that one face and is
+        // left alone; pairs that only TOUCH are rejected outright by MinOverlapVolume below.)
+        internal const int OverlapCategory = 1; // Mission objective (red)
+        private static readonly Color OverlapColor = new Color(1f, 0.95f, 0.4f, 0.85f);
+        private static bool _highlightOverlaps = true;
+
+        // The patches are tunable like any category, because a faint patch is useless. The fill is
+        // alpha-blended and the outline is a second mesh drawn on top of it - that edge is what makes a
+        // thin sliver of shared space readable at all. Opacity is its own slider (still scaled by the
+        // global one), the outline thickness is in world metres like the wire-thickness slider.
+        internal const float MinOverlapOpacity = 0f;
+        internal const float MaxOverlapOpacity = 1f;
+        private static float _overlapOpacity = 1f;
+
+        internal const float MinOverlapOutline = 0f;
+        internal const float MaxOverlapOutline = 0.3f;
+        private static float _overlapOutline = 0.02f;
+        private static bool _overlapFill = true;
+
+        private Mesh _overlapMesh;
+        private Mesh _overlapOutlineMesh;
+        private Material _overlapMaterial;
+        private readonly List<Vector3> _overlapEdges = new List<Vector3>(); // outline line pairs
+        private int _overlapPairs;         // red-trigger pairs whose volumes actually intersect
+        private int _overlapInViewCount;   // red triggers that made it into the view this rebuild
+        private bool _overlapSampledPatch; // the patch is an estimate, not a clipped exact volume
+        private string _overlapShapeSummary = "none"; // e.g. "1 box, 1 sphere" - shown in the readouts
+        private static bool[] _sampleOccupied;        // scratch occupancy grid for the sampler
+
         // Only colliders within this distance of the player/camera are drawn. Adjustable at runtime;
         // the minimum is deliberately small so the view can be dialled right down when the scene is
         // dense and "solid colliders" is on.
@@ -95,6 +140,20 @@ namespace SlopMod
         // the first N triangles, so a huge level mesh cannot melt the framerate.
         private const int MaxVerticesPerCategory = 150000;
         private const int MaxMeshTrianglesPerCollider = 4000;
+
+        // Two red triggers that only touch (or share a face) must not count as "overlapping": the
+        // intersection volume of such a pair is zero, so anything under this many cubic metres is
+        // treated as no shared space at all.
+        private const float MinOverlapVolume = 1e-5f;
+
+        // The exact clipper can only do box-vs-box (only a box has six planes to clip against). Every
+        // other red trigger shape is SAMPLED instead: the intersection of the two colliders' bounds is
+        // diced into at most MaxSampleCellsPerAxis cells per axis and a cell counts as shared when its
+        // centre is inside both shapes. That needs no surface clipping at all, so a sphere / capsule /
+        // mesh / terrain trigger works like a box - only the RESOLUTION of the patch is finite, never
+        // its position. Cells never shrink below MinSampleCellSize, so a huge overlap stays cheap.
+        private const int MaxSampleCellsPerAxis = 20;
+        private const float MinSampleCellSize = 0.2f;
 
         // Wire-frame line thickness (world metres). 0 keeps Unity's cheap 1-pixel line pass; anything
         // larger expands each segment into crossed quads, because URP has no variable line width.
@@ -329,6 +388,88 @@ namespace SlopMod
             if (SlopModPlugin.Log != null) SlopModPlugin.Log.LogInfo("Collider view " + (Instance._showColliders ? "ON" : "OFF"));
         }
 
+        /// <summary>
+        /// Whether the shared volume of two overlapping red (mission-objective) triggers is drawn as a
+        /// solid light-yellow patch.
+        /// </summary>
+        internal static bool HighlightOverlaps { get { return _highlightOverlaps; } }
+
+        /// <summary>
+        /// How many red-trigger pairs overlapped at the last rebuild (0 = the highlight found nothing to
+        /// mark, which is also what the F1 monitor reports).
+        /// </summary>
+        internal static int OverlapPairCount { get { return Instance != null ? Instance._overlapPairs : 0; } }
+
+        /// <summary>
+        /// One short report of what the overlap highlight found the last time it ran, e.g.
+        /// "1 pair(s); 5 box red trigger(s) in view". Being able to see the count tells "the highlight is
+        /// finding nothing" apart from "there is nothing there to mark" - and the tail reports red
+        /// triggers that are sphere / capsule / terrain shaped, which cannot be intersected cheaply.
+        /// </summary>
+        internal static string DescribeOverlaps()
+        {
+            if (Instance == null) return "not running";
+            if (!_highlightOverlaps) return "OFF";
+
+            // The shape list is the useful part: it tells "the highlight is finding nothing" apart from
+            // "there is nothing there to mark" apart from "both triggers were seen but they miss".
+            if (Instance._overlapPairs > 0)
+            {
+                return Instance._overlapPairs + " pair(s) - " + Instance._overlapShapeSummary + " in view"
+                    + (Instance._overlapSampledPatch ? " (sampled)" : " (exact)");
+            }
+
+            if (Instance._overlapInViewCount == 0) return "no red trigger(s) in view";
+            if (Instance._overlapInViewCount == 1) return "1 red trigger in view - two are needed";
+            return "no shared space - " + Instance._overlapShapeSummary + " in view";
+        }
+
+        /// <summary>Turns the light-yellow overlap highlight on / off and forces a rebuild.</summary>
+        internal static void ToggleHighlightOverlaps()
+        {
+            EnsureExists();
+            _highlightOverlaps = !_highlightOverlaps;
+            MarkCategoryDirty(OverlapCategory);
+            if (SlopModPlugin.Log != null)
+            {
+                SlopModPlugin.Log.LogInfo("Trigger overlap highlight " + (_highlightOverlaps ? "ON" : "OFF"));
+            }
+        }
+
+        /// <summary>Alpha multiplier for the overlap patches; the global Display opacity still scales it.</summary>
+        internal static float OverlapOpacity
+        {
+            get { return _overlapOpacity; }
+            set
+            {
+                float clamped = Mathf.Clamp(value, MinOverlapOpacity, MaxOverlapOpacity);
+                if (Mathf.Approximately(clamped, _overlapOpacity)) return;
+                _overlapOpacity = clamped;
+                if (Instance != null) Instance.ApplyOpacity();
+            }
+        }
+
+        /// <summary>Solid patches (on) or just the outline of the shared volume (off).</summary>
+        internal static bool OverlapFill { get { return _overlapFill; } }
+
+        internal static void SetOverlapFill(bool filled)
+        {
+            _overlapFill = filled;
+        }
+
+        /// <summary>Outline thickness of the patches in world metres (0 = Unity's 1-pixel line pass).</summary>
+        internal static float OverlapOutline
+        {
+            get { return _overlapOutline; }
+            set
+            {
+                float clamped = Mathf.Clamp(value, MinOverlapOutline, MaxOverlapOutline);
+                if (Mathf.Approximately(clamped, _overlapOutline)) return;
+                _overlapOutline = clamped;
+                if (Instance != null) Instance.RefreshOverlapOutline();
+            }
+        }
+
         private void Awake()
         {
             if (Instance != null && Instance != this)
@@ -388,6 +529,22 @@ namespace SlopMod
                 Material material = _materials[i];
                 if (mesh == null || material == null || mesh.vertexCount == 0) continue;
                 Graphics.DrawMesh(mesh, Matrix4x4.identity, material, 0);
+            }
+
+            // The light-yellow overlap patches are drawn last: their material sits one step later in the
+            // transparent queue, so a patch always blends on top of the red volumes that produced it.
+            // Fill and outline are separate meshes, so each can be toggled on its own.
+            if (_highlightOverlaps && _overlapMaterial != null)
+            {
+                if (_overlapFill && _overlapMesh != null && _overlapMesh.vertexCount > 0)
+                {
+                    Graphics.DrawMesh(_overlapMesh, Matrix4x4.identity, _overlapMaterial, 0);
+                }
+
+                if (_overlapOutlineMesh != null && _overlapOutlineMesh.vertexCount > 0)
+                {
+                    Graphics.DrawMesh(_overlapOutlineMesh, Matrix4x4.identity, _overlapMaterial, 0);
+                }
             }
         }
 
@@ -489,6 +646,10 @@ namespace SlopMod
                 if (IsCategoryFilled(i)) triangles[i] = new List<int>();
             }
 
+            // The light-yellow overlap patches are rebuilt together with the red category they annotate.
+            bool overlapDue = _categoryDirty[OverlapCategory];
+            List<Collider> overlapColliders = null;
+
             int[] metadata = _metaCategory;
             bool[] ignoreFlags = _metaIgnoreRadius;
 
@@ -521,7 +682,18 @@ namespace SlopMod
                 // Draw the collider's REAL shape (in world space), not its axis-aligned bounds.
                 AppendCollider(vertices[category], triangles[category], collider, IsCategoryFilled(category),
                     haveCenter, center, radius);
+
+                // Remember the red triggers that made it into the view; the light-yellow overlap patches
+                // are built from these once the whole collider list has been walked.
+                if (category == OverlapCategory)
+                {
+                    if (overlapColliders == null) overlapColliders = new List<Collider>();
+                    overlapColliders.Add(collider);
+                }
             }
+
+            // Rebuild (or clear) the light-yellow overlap patches - they follow the red category.
+            if (overlapDue) BuildOverlapMesh(overlapColliders);
 
             for (int i = 0; i < count; i++)
             {
@@ -1025,13 +1197,583 @@ namespace SlopMod
             t.Add(c);
         }
 
+        // --- overlapping-trigger highlight (light yellow) ------------------------
+
+        /// <summary>
+        /// Rebuilds the light-yellow overlap patches from the red (mission-objective) colliders that are
+        /// currently drawn. Every shape takes part: box-vs-box is clipped exactly and any pair involving
+        /// a sphere / capsule / terrain shape is sampled instead (see <see cref="AppendSampledOverlap"/>),
+        /// so a patch appears wherever two red volumes really do share space. Fewer than two red volumes
+        /// in view clears the patches - which is also what happens when the trigger view is off, the red
+        /// category is hidden or nothing is inside the view distance.
+        /// </summary>
+        private void BuildOverlapMesh(List<Collider> colliders)
+        {
+            if (_overlapMesh == null) _overlapMesh = NewMesh();
+
+            int count = colliders != null ? colliders.Count : 0;
+
+            // Every red trigger that made it into the view is reduced to a shape once, so the pair loop
+            // below stays cheap and the readouts can name the shapes that were actually found.
+            SampleShape[] shapes = count > 0 ? new SampleShape[count] : null;
+            for (int i = 0; i < count; i++) shapes[i] = DescribeShape(colliders[i]);
+
+            _overlapInViewCount = count;
+            _overlapShapeSummary = SummariseShapes(shapes);
+            _overlapSampledPatch = false;
+
+            if (count < 2)
+            {
+                _overlapPairs = 0;
+                _overlapMesh.Clear();
+                _overlapEdges.Clear();
+                RefreshOverlapOutline();
+                return;
+            }
+
+            List<Vector3> vertices = new List<Vector3>();
+            List<int> triangles = new List<int>();
+
+            int pairs = 0;
+            bool budgetHit = false;
+            for (int i = 0; i < count && !budgetHit; i++)
+            {
+                for (int j = i + 1; j < count; j++)
+                {
+                    // Two volumes that do not even share a world-space AABB cannot overlap.
+                    if (!shapes[i].WorldBounds.Intersects(shapes[j].WorldBounds)) continue;
+
+                    int vertexStart = vertices.Count;
+                    int triangleStart = triangles.Count;
+
+                    bool sampled = shapes[i].Kind != SampleKind.Box || shapes[j].Kind != SampleKind.Box;
+                    bool any;
+                    if (sampled)
+                    {
+                        // A sphere / capsule / terrain shape (or one the exact clipper cannot describe):
+                        // estimated with the occupancy grid, which only ever emits cells that are
+                        // strictly inside BOTH shapes, so two volumes that merely touch stay empty.
+                        any = AppendSampledOverlap(vertices, triangles, shapes[i], shapes[j]);
+                    }
+                    else
+                    {
+                        // The boundary of the intersection is "A's surface inside B" plus "B's surface
+                        // inside A"; together those two clipped surfaces enclose the shared volume.
+                        any = AppendClippedBoxSurface(vertices, triangles, shapes[i].Corners, shapes[j].Corners);
+                        if (AppendClippedBoxSurface(vertices, triangles, shapes[j].Corners, shapes[i].Corners)) any = true;
+                    }
+                    if (!any) continue;
+
+                    // Two boxes that merely touch produce a boundary but no volume - their coincident
+                    // faces cancel out - so a zero signed volume means "no shared space" and the patch is
+                    // dropped again. That also keeps the reported pair count honest. (A sampled patch
+                    // needs no such test: an empty intersection simply leaves no cells behind.)
+                    if (!sampled && Mathf.Abs(SignedVolume(vertices, triangles, triangleStart)) <= MinOverlapVolume)
+                    {
+                        vertices.RemoveRange(vertexStart, vertices.Count - vertexStart);
+                        triangles.RemoveRange(triangleStart, triangles.Count - triangleStart);
+                        continue;
+                    }
+
+                    pairs++;
+                    if (sampled) _overlapSampledPatch = true;
+
+                    if (vertices.Count >= MaxVerticesPerCategory) { budgetHit = true; break; }
+                }
+            }
+
+            _overlapPairs = pairs;
+            ApplyMesh(_overlapMesh, vertices, triangles, true, 0f);
+
+            // Every unique triangle edge of the patch surface (clipped or sampled) is the outline.
+            _overlapEdges.Clear();
+            AppendUniqueEdges(_overlapEdges, vertices, triangles);
+            RefreshOverlapOutline();
+        }
+
+        // --- the shape a red trigger is tested as (used by the sampled overlap path) ------------
+
+        /// <summary>The form a red trigger's volume was reduced to. Only <see cref="SampleKind.Box"/>
+        /// can be clipped exactly; every other kind goes through the occupancy grid.</summary>
+        private enum SampleKind
+        {
+            Box,     // box collider, or a mesh collider (drawn as its local bounds)
+            Sphere,
+            Capsule,
+            Bounds   // nothing testable (a terrain trigger, say) - its world bounds stand in
+        }
+
+        /// <summary>
+        /// A red trigger reduced to something a single world-space point can be tested against: an
+        /// oriented box (the very corners the exact clipper uses), or a sphere / capsule that is tested
+        /// analytically in the collider's own local space, so a moved, rotated or scaled trigger still
+        /// tests correctly. <see cref="WorldBounds"/> is the collider's own world bounds - a cheap
+        /// reject for the sampler and the box the sampling grid is fitted to.
+        /// </summary>
+        private struct SampleShape
+        {
+            public SampleKind Kind;
+            public Vector3[] Corners;     // oriented box; null for sphere / capsule
+            public Transform Transform;   // null for the oriented-box form
+            public Vector3 LocalCenter;
+            public Vector3 LocalAxis;     // capsule's direction in local space (zero => a sphere)
+            public float LocalRadius;
+            public float LocalHalfHeight; // half of the capsule's straight section (zero => a sphere)
+            public Bounds WorldBounds;
+
+            public bool Contains(Vector3 point)
+            {
+                // Most sample points fail the bounds test, so it comes first.
+                if (!WorldBounds.Contains(point)) return false;
+
+                if (Corners == null)
+                {
+                    Vector3 local = Transform.InverseTransformPoint(point) - LocalCenter;
+                    float axial = Mathf.Clamp(Vector3.Dot(local, LocalAxis), -LocalHalfHeight, LocalHalfHeight);
+                    Vector3 nearest = LocalAxis * axial;
+                    return (local - nearest).sqrMagnitude <= LocalRadius * LocalRadius;
+                }
+
+                // Inside an oriented box = on the inner side of all six of its planes.
+                Vector4[] planes = GetBoxPlanes(Corners);
+                for (int i = 0; i < 6; i++)
+                {
+                    Vector4 plane = planes[i];
+
+                    // A box with a zero-size axis has no volume, so it cannot share any - and that
+                    // axis' plane has no normal to test against, so it would let every point through.
+                    if (plane.x * plane.x + plane.y * plane.y + plane.z * plane.z < 1e-8f) return false;
+
+                    if (plane.x * point.x + plane.y * point.y + plane.z * point.z + plane.w > 0f) return false;
+                }
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// The shape a red trigger is tested as. A box collider - and a mesh collider, which the rest of
+        /// the visualiser already draws as its local bounds - keeps its exact oriented box and feeds the
+        /// exact clipper; a sphere / capsule is tested analytically; anything else (a terrain collider)
+        /// falls back to its own world bounds.
+        /// </summary>
+        private static SampleShape DescribeShape(Collider collider)
+        {
+            Vector3[] corners;
+            if (TryGetColliderBox(collider, out corners)) return BoxShape(collider, corners);
+
+            SphereCollider sphere = collider as SphereCollider;
+            if (sphere != null)
+            {
+                SampleShape sphereShape = default(SampleShape);
+                sphereShape.Kind = SampleKind.Sphere;
+                sphereShape.Transform = sphere.transform;
+                sphereShape.LocalCenter = sphere.center;
+                sphereShape.LocalRadius = sphere.radius;
+                sphereShape.WorldBounds = sphere.bounds;
+                return sphereShape;
+            }
+
+            CapsuleCollider capsule = collider as CapsuleCollider;
+            if (capsule != null)
+            {
+                SampleShape capsuleShape = default(SampleShape);
+                capsuleShape.Kind = SampleKind.Capsule;
+                capsuleShape.Transform = capsule.transform;
+                capsuleShape.LocalCenter = capsule.center;
+                capsuleShape.LocalAxis = capsule.direction == 0 ? Vector3.right : (capsule.direction == 2 ? Vector3.forward : Vector3.up);
+                capsuleShape.LocalRadius = capsule.radius;
+                capsuleShape.LocalHalfHeight = Mathf.Max(0f, capsule.height * 0.5f - capsule.radius);
+                capsuleShape.WorldBounds = capsule.bounds;
+                return capsuleShape;
+            }
+
+            // No shape of its own that can be tested - the collider's own bounds stand in.
+            SampleShape boundsShape = default(SampleShape);
+            boundsShape.Kind = SampleKind.Bounds;
+            boundsShape.Corners = AxisAlignedCorners(collider.bounds);
+            boundsShape.WorldBounds = collider.bounds;
+            return boundsShape;
+        }
+
+        private static SampleShape BoxShape(Collider collider, Vector3[] corners)
+        {
+            SampleShape shape = default(SampleShape);
+            shape.Kind = SampleKind.Box;
+            shape.Corners = corners;
+            shape.WorldBounds = collider.bounds;
+            return shape;
+        }
+
+        /// <summary>The 8 world-space corners of a world-axis-aligned box, in the order the box helpers use.</summary>
+        private static Vector3[] AxisAlignedCorners(Bounds bounds)
+        {
+            Vector3 min = bounds.min;
+            Vector3 max = bounds.max;
+            return new Vector3[]
+            {
+                new Vector3(min.x, min.y, min.z), new Vector3(max.x, min.y, min.z),
+                new Vector3(max.x, max.y, min.z), new Vector3(min.x, max.y, min.z),
+                new Vector3(min.x, min.y, max.z), new Vector3(max.x, min.y, max.z),
+                new Vector3(max.x, max.y, max.z), new Vector3(min.x, max.y, max.z)
+            };
+        }
+
+
+        /// <summary>Lists the shapes the patches were built from (e.g. "1 box, 1 sphere") so the
+        /// readouts can show what was actually found.</summary>
+        private static string SummariseShapes(SampleShape[] shapes)
+        {
+            if (shapes == null || shapes.Length == 0) return "none";
+
+            int boxes = 0;
+            int spheres = 0;
+            int capsules = 0;
+            int boundsOnly = 0;
+            for (int i = 0; i < shapes.Length; i++)
+            {
+                switch (shapes[i].Kind)
+                {
+                    case SampleKind.Sphere: spheres++; break;
+                    case SampleKind.Capsule: capsules++; break;
+                    case SampleKind.Bounds: boundsOnly++; break;
+                    default: boxes++; break;
+                }
+            }
+
+            string text = null;
+            if (boxes > 0) text = AppendShapeCount(text, boxes, "box");
+            if (spheres > 0) text = AppendShapeCount(text, spheres, "sphere");
+            if (capsules > 0) text = AppendShapeCount(text, capsules, "capsule");
+            if (boundsOnly > 0) text = AppendShapeCount(text, boundsOnly, "bounds-only");
+            return text ?? "none";
+        }
+
+        private static string AppendShapeCount(string text, int count, string name)
+        {
+            return text == null ? count + " " + name : text + ", " + count + " " + name;
+        }
+
+        /// <summary>
+        /// Estimates the shared volume of a pair the exact clipper cannot do, by sampling: the
+        /// intersection of the two colliders' bounds is diced into at most
+        /// <see cref="MaxSampleCellsPerAxis"/> cells per axis, every cell whose centre is inside BOTH
+        /// shapes counts as shared, and a shared cell contributes only the faces that border a cell which
+        /// is not shared. The result is therefore a closed solid whose surface follows the real shapes -
+        /// only its resolution is finite, never its position - and it works for every collider type,
+        /// because no surface ever has to be clipped against another shape.
+        /// </summary>
+        private static bool AppendSampledOverlap(List<Vector3> v, List<int> t, SampleShape a, SampleShape b)
+        {
+            Vector3 min = Vector3.Max(a.WorldBounds.min, b.WorldBounds.min);
+            Vector3 max = Vector3.Min(a.WorldBounds.max, b.WorldBounds.max);
+            if (min.x >= max.x || min.y >= max.y || min.z >= max.z) return false;
+
+            Vector3 size = max - min;
+            float longest = Mathf.Max(size.x, Mathf.Max(size.y, size.z));
+            float cell = Mathf.Max(longest / MaxSampleCellsPerAxis, MinSampleCellSize);
+            int nx = Mathf.Clamp(Mathf.CeilToInt(size.x / cell), 1, MaxSampleCellsPerAxis);
+            int ny = Mathf.Clamp(Mathf.CeilToInt(size.y / cell), 1, MaxSampleCellsPerAxis);
+            int nz = Mathf.Clamp(Mathf.CeilToInt(size.z / cell), 1, MaxSampleCellsPerAxis);
+            Vector3 step = new Vector3(size.x / nx, size.y / ny, size.z / nz);
+
+            int total = nx * ny * nz;
+            if (_sampleOccupied == null || _sampleOccupied.Length < total) _sampleOccupied = new bool[total];
+            else System.Array.Clear(_sampleOccupied, 0, total);
+            bool[] occupied = _sampleOccupied;
+
+            int shared = 0;
+            for (int z = 0; z < nz; z++)
+            {
+                for (int y = 0; y < ny; y++)
+                {
+                    for (int x = 0; x < nx; x++)
+                    {
+                        // The cell's centre, in world space.
+                        Vector3 point = min + new Vector3((x + 0.5f) * step.x, (y + 0.5f) * step.y, (z + 0.5f) * step.z);
+                        if (!a.Contains(point) || !b.Contains(point)) continue;
+                        occupied[(z * ny + y) * nx + x] = true;
+                        shared++;
+                    }
+                }
+            }
+
+            // Nothing inside both at this resolution: the volumes miss, or they only touch (a coincident
+            // face encloses no volume), or the shared sliver is thinner than one cell.
+            if (shared == 0) return false;
+
+            Vector3 stepX = new Vector3(step.x, 0f, 0f);
+            Vector3 stepY = new Vector3(0f, step.y, 0f);
+            Vector3 stepZ = new Vector3(0f, 0f, step.z);
+
+            for (int z = 0; z < nz; z++)
+            {
+                for (int y = 0; y < ny; y++)
+                {
+                    for (int x = 0; x < nx; x++)
+                    {
+                        if (!occupied[(z * ny + y) * nx + x]) continue;
+
+                        Vector3 corner = min + new Vector3(x * step.x, y * step.y, z * step.z);
+
+                        // A face is emitted only where the neighbouring cell is not shared, so the patch
+                        // is a shell rather than a stack of cubes. (Winding does not matter here: the
+                        // patch material is double-sided.)
+                        if (x == 0 || !occupied[(z * ny + y) * nx + (x - 1)])
+                            AddQuad(v, t, corner, corner + stepY, corner + stepY + stepZ, corner + stepZ);
+                        if (x == nx - 1 || !occupied[(z * ny + y) * nx + (x + 1)])
+                            AddQuad(v, t, corner + stepX, corner + stepX + stepZ, corner + stepX + stepY + stepZ, corner + stepX + stepY);
+                        if (y == 0 || !occupied[(z * ny + (y - 1)) * nx + x])
+                            AddQuad(v, t, corner, corner + stepZ, corner + stepX + stepZ, corner + stepX);
+                        if (y == ny - 1 || !occupied[(z * ny + (y + 1)) * nx + x])
+                            AddQuad(v, t, corner + stepY, corner + stepX + stepY, corner + stepX + stepY + stepZ, corner + stepY + stepZ);
+                        if (z == 0 || !occupied[((z - 1) * ny + y) * nx + x])
+                            AddQuad(v, t, corner, corner + stepX, corner + stepX + stepY, corner + stepY);
+                        if (z == nz - 1 || !occupied[((z + 1) * ny + y) * nx + x])
+                            AddQuad(v, t, corner + stepZ, corner + stepY + stepZ, corner + stepX + stepY + stepZ, corner + stepX + stepZ);
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Every unique triangle edge of the patch surface (clipped or sampled) as a line pair, which is
+        /// what the outline mesh draws. Deduplicated with the same index-key trick the mesh wireframe
+        /// uses: both paths emit their own copy of every vertex per triangle, so the edges the facets
+        /// share stay in - the outline is the whole surface's wireframe, and that is what makes a thin
+        /// sliver of shared space readable when Fill is off.
+        /// </summary>
+        private static void AppendUniqueEdges(List<Vector3> lines, List<Vector3> vertices, List<int> triangles)
+        {
+            if (_edgeScratch == null) _edgeScratch = new HashSet<long>();
+            _edgeScratch.Clear();
+
+            for (int i = 0; i + 2 < triangles.Count; i += 3)
+            {
+                AppendEdge(lines, vertices, triangles[i], triangles[i + 1]);
+                AppendEdge(lines, vertices, triangles[i + 1], triangles[i + 2]);
+                AppendEdge(lines, vertices, triangles[i + 2], triangles[i]);
+            }
+        }
+
+        private static void AppendEdge(List<Vector3> lines, List<Vector3> vertices, int a, int b)
+        {
+            if (a < 0 || b < 0 || a >= vertices.Count || b >= vertices.Count) return;
+            int lo = a < b ? a : b;
+            int hi = a < b ? b : a;
+            long key = ((long)lo << 32) | (uint)hi;
+            if (!_edgeScratch.Add(key)) return;
+
+            lines.Add(vertices[lo]);
+            lines.Add(vertices[hi]);
+        }
+
+        /// <summary>
+        /// Re-applies the current outline thickness to the cached edge pairs. This is what the outline
+        /// slider calls, so dragging it costs one mesh upload instead of a full collider rebuild.
+        /// </summary>
+        private void RefreshOverlapOutline()
+        {
+            if (_overlapOutlineMesh == null) _overlapOutlineMesh = NewMesh();
+            ApplyMesh(_overlapOutlineMesh, _overlapEdges, null, false, _overlapOutline);
+        }
+
+        /// <summary>
+        /// The oriented box a red trigger is visualised as. Box colliders are exact; a mesh collider is
+        /// drawn as its local bounds (mesh data is stripped in the shipped build), so the very same box is
+        /// used here, which keeps a patch aligned with the red volume that produced it.
+        /// </summary>
+        private static bool TryGetColliderBox(Collider collider, out Vector3[] corners)
+        {
+            BoxCollider box = collider as BoxCollider;
+            if (box != null)
+            {
+                Vector3 half = new Vector3(Mathf.Abs(box.size.x), Mathf.Abs(box.size.y), Mathf.Abs(box.size.z)) * 0.5f;
+                corners = GetOrientedBoxCorners(box.transform, box.center - half, box.center + half);
+                return true;
+            }
+
+            MeshCollider meshCollider = collider as MeshCollider;
+            if (meshCollider != null && meshCollider.sharedMesh != null)
+            {
+                Bounds local = meshCollider.sharedMesh.bounds;
+                corners = GetOrientedBoxCorners(meshCollider.transform, local.min, local.max);
+                return true;
+            }
+
+            // Sphere / capsule / terrain triggers have no cheap exact intersection volume, so they are
+            // counted (the F1 monitor reports them) but not patched.
+            corners = null;
+            return false;
+        }
+
+        /// <summary>
+        /// World-space corners of a box given by a local min/max corner, in the order the box helpers use
+        /// (0..3 = bottom face, 4..7 = top face).
+        /// </summary>
+        private static Vector3[] GetOrientedBoxCorners(Transform tr, Vector3 localMin, Vector3 localMax)
+        {
+            Vector3[] corners = new Vector3[8];
+            corners[0] = tr.TransformPoint(new Vector3(localMin.x, localMin.y, localMin.z));
+            corners[1] = tr.TransformPoint(new Vector3(localMax.x, localMin.y, localMin.z));
+            corners[2] = tr.TransformPoint(new Vector3(localMax.x, localMax.y, localMin.z));
+            corners[3] = tr.TransformPoint(new Vector3(localMin.x, localMax.y, localMin.z));
+            corners[4] = tr.TransformPoint(new Vector3(localMin.x, localMin.y, localMax.z));
+            corners[5] = tr.TransformPoint(new Vector3(localMax.x, localMin.y, localMax.z));
+            corners[6] = tr.TransformPoint(new Vector3(localMax.x, localMax.y, localMax.z));
+            corners[7] = tr.TransformPoint(new Vector3(localMin.x, localMax.y, localMax.z));
+            return corners;
+        }
+
+        /// <summary>
+        /// Appends the part of <paramref name="subject"/>'s surface that lies inside the box
+        /// <paramref name="clip"/> (both given as world-space corners). Returns true when anything
+        /// survived, which means the two boxes share space.
+        /// </summary>
+        private static bool AppendClippedBoxSurface(List<Vector3> v, List<int> t, Vector3[] subject, Vector3[] clip)
+        {
+            Vector4[] planes = GetBoxPlanes(clip);
+            bool any = false;
+
+            for (int i = 0; i < BoxSurfaceTriangles.Length; i += 3)
+            {
+                _clipPolygon.Clear();
+                _clipPolygon.Add(subject[BoxSurfaceTriangles[i]]);
+                _clipPolygon.Add(subject[BoxSurfaceTriangles[i + 1]]);
+                _clipPolygon.Add(subject[BoxSurfaceTriangles[i + 2]]);
+
+                for (int p = 0; p < 6 && _clipPolygon.Count > 0; p++)
+                {
+                    ClipPolygonByPlane(_clipPolygon, planes[p]);
+                }
+
+                if (_clipPolygon.Count < 3) continue;
+
+                // The clipped polygon is convex, so a triangle fan is enough.
+                int baseIndex = v.Count;
+                v.AddRange(_clipPolygon);
+                for (int k = 1; k + 1 < _clipPolygon.Count; k++) Tri(t, baseIndex, baseIndex + k, baseIndex + k + 1);
+                any = true;
+            }
+
+            return any;
+        }
+
+        /// <summary>
+        /// Signed volume of the triangle soup added from <paramref name="triangleStart"/> onwards, via the
+        /// divergence theorem (sum of tetrahedra against the origin). The clipped faces are oriented
+        /// outwards, so the result is the volume the faces enclose - and it cancels to zero when the two
+        /// boxes only touch.
+        /// </summary>
+        private static float SignedVolume(List<Vector3> vertices, List<int> triangles, int triangleStart)
+        {
+            double sum = 0.0;
+            for (int i = triangleStart; i + 2 < triangles.Count; i += 3)
+            {
+                Vector3 a = vertices[triangles[i]];
+                Vector3 b = vertices[triangles[i + 1]];
+                Vector3 c = vertices[triangles[i + 2]];
+                sum += Vector3.Dot(a, Vector3.Cross(b, c)) / 6.0;
+            }
+            return (float)sum;
+        }
+
+        /// <summary>
+        /// The six outward half-spaces of a box given by its world-space corners, as (normal, d) planes
+        /// where "inside" means dot(normal, p) + d &lt;= 0.
+        /// </summary>
+        private static Vector4[] GetBoxPlanes(Vector3[] c)
+        {
+            Vector3 axisX = (c[1] - c[0]).normalized;
+            Vector3 axisY = (c[3] - c[0]).normalized;
+            Vector3 axisZ = (c[4] - c[0]).normalized;
+
+            _boxPlanes[0] = MakePlane(-axisX, c[0]);
+            _boxPlanes[1] = MakePlane(axisX, c[1]);
+            _boxPlanes[2] = MakePlane(-axisY, c[0]);
+            _boxPlanes[3] = MakePlane(axisY, c[3]);
+            _boxPlanes[4] = MakePlane(-axisZ, c[0]);
+            _boxPlanes[5] = MakePlane(axisZ, c[4]);
+            return _boxPlanes;
+        }
+
+        /// <summary>Plane through a point with the given outward normal (inside: dot + d &lt;= 0).</summary>
+        private static Vector4 MakePlane(Vector3 outwardNormal, Vector3 pointOnPlane)
+        {
+            return new Vector4(outwardNormal.x, outwardNormal.y, outwardNormal.z, -Vector3.Dot(outwardNormal, pointOnPlane));
+        }
+
+        /// <summary>
+        /// Sutherland-Hodgman: clips a convex polygon in place against one plane, keeping the points that
+        /// satisfy dot(normal, p) + d &lt;= 0 (i.e. the side the box's interior is on).
+        /// </summary>
+        private static void ClipPolygonByPlane(List<Vector3> polygon, Vector4 plane)
+        {
+            if (polygon.Count == 0) return;
+
+            Vector3 normal = new Vector3(plane.x, plane.y, plane.z);
+            float offset = plane.w;
+
+            int previousIndex = polygon.Count - 1;
+            float previousDistance = Vector3.Dot(normal, polygon[previousIndex]) + offset;
+            bool previousInside = previousDistance <= 0f;
+
+            for (int i = 0; i < polygon.Count; i++)
+            {
+                Vector3 current = polygon[i];
+                float currentDistance = Vector3.Dot(normal, current) + offset;
+                bool currentInside = currentDistance <= 0f;
+
+                if (currentInside != previousInside)
+                {
+                    // The edge crosses the plane - emit the crossing point first.
+                    float denominator = previousDistance - currentDistance;
+                    if (Mathf.Abs(denominator) > 1e-6f)
+                    {
+                        float factor = previousDistance / denominator;
+                        _clipScratch.Add(polygon[previousIndex] + (current - polygon[previousIndex]) * factor);
+                    }
+                }
+
+                if (currentInside) _clipScratch.Add(current);
+
+                previousIndex = i;
+                previousDistance = currentDistance;
+                previousInside = currentInside;
+            }
+
+            polygon.Clear();
+            polygon.AddRange(_clipScratch);
+            _clipScratch.Clear();
+        }
+
+        /// <summary>
+        /// The 12 triangles of a box surface, as indices into the 8 corners produced by
+        /// <see cref="GetBoxCorners"/> (same layout as <see cref="AppendBoxCorners"/>).
+        /// </summary>
+        private static readonly int[] BoxSurfaceTriangles =
+        {
+            0, 1, 2, 0, 2, 3,
+            5, 4, 7, 5, 7, 6,
+            4, 0, 3, 4, 3, 7,
+            1, 5, 6, 1, 6, 2,
+            4, 5, 1, 4, 1, 0,
+            3, 2, 6, 3, 6, 7
+        };
+
+        // Scratch storage for the overlap clipper - only ever used on the main thread, one call at a time.
+        private static readonly List<Vector3> _clipPolygon = new List<Vector3>(16);
+        private static readonly List<Vector3> _clipScratch = new List<Vector3>(16);
+        private static readonly Vector4[] _boxPlanes = new Vector4[6];
+
         private bool EnsureMaterials()
         {
             if (_materials == null) _materials = new Material[CategoryDefs.Length];
             if (_meshes == null) _meshes = new Mesh[CategoryDefs.Length];
 
             // Fast path: everything is already built - never call Shader.Find on a per-frame basis.
-            bool ready = true;
+            bool ready = _overlapMaterial != null;
             for (int i = 0; i < _materials.Length; i++)
             {
                 if (_materials[i] == null) { ready = false; break; }
@@ -1053,6 +1795,17 @@ namespace SlopMod
             {
                 if (_materials[i] == null) _materials[i] = MakeMaterial(shader, CategoryDefs[i].Color);
             }
+
+            // The light-yellow overlap patches get their own material: the same transparent unlit setup
+            // as the categories, but one step later in the render queue, so a patch draws over the red
+            // volumes it marks.
+            if (_overlapMaterial == null)
+            {
+                _overlapMaterial = MakeMaterial(shader,
+                    new Color(OverlapColor.r, OverlapColor.g, OverlapColor.b, OverlapColor.a * _overlapOpacity));
+                _overlapMaterial.renderQueue = (int)RenderQueue.Transparent + 1;
+            }
+
             ApplyOpacity();
             return true;
         }
@@ -1119,13 +1872,22 @@ namespace SlopMod
         /// <summary>Re-applies the current <see cref="Opacity"/> to every cached material.</summary>
         private void ApplyOpacity()
         {
-            if (_materials == null) return;
-            for (int i = 0; i < _materials.Length; i++)
+            if (_materials != null)
             {
-                Material material = _materials[i];
-                if (material == null) continue;
-                Color c = CategoryDefs[i].Color;
-                SetColor(material, new Color(c.r, c.g, c.b, c.a * _opacity));
+                for (int i = 0; i < _materials.Length; i++)
+                {
+                    Material material = _materials[i];
+                    if (material == null) continue;
+                    Color c = CategoryDefs[i].Color;
+                    SetColor(material, new Color(c.r, c.g, c.b, c.a * _opacity));
+                }
+            }
+
+            // The overlap patches have their own opacity, still scaled by the global one.
+            if (_overlapMaterial != null)
+            {
+                SetColor(_overlapMaterial, new Color(OverlapColor.r, OverlapColor.g, OverlapColor.b,
+                    OverlapColor.a * _overlapOpacity * _opacity));
             }
         }
 

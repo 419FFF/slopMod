@@ -126,9 +126,12 @@ namespace SlopMod
             }
         }
 
-        public override void OnMenuGainedFocus()
+        /// <summary>
+        /// Runs after the game gives this menu focus (see CompatPatches). It is not an override because
+        /// <c>OnMenuGainedFocus</c> gained an argument on 1.10B and newer.
+        /// </summary>
+        internal void SelectFirstOption()
         {
-            base.OnMenuGainedFocus();
             if (_buttons.Count > 0 && EventSystem.current != null)
             {
                 EventSystem.current.SetSelectedGameObject(_buttons[0].gameObject);

@@ -18,7 +18,8 @@ namespace SlopMod
     /// earlier in the frame). The Cinemachine brain(s) are switched off while freecam is active.
     ///
     /// Controls: hold the right mouse button to look, WASD to move, Q/E (or Space/Ctrl) down/up,
-    /// Shift to move faster, mouse wheel to change the speed.
+    /// Shift to move faster, mouse wheel to change the speed (the wheel goes to the slopMod window instead
+    /// while the pointer is over it).
     /// </summary>
     internal sealed class FreeCam : MonoBehaviour
     {
@@ -160,8 +161,13 @@ namespace SlopMod
 
             if (mouse != null)
             {
-                float scroll = mouse.scroll.ReadValue().y;
-                if (Mathf.Abs(scroll) > 0.01f) _speed = Mathf.Clamp(_speed * (1f + scroll * 0.1f), 0.5f, 300f);
+                // The wheel is the speed control - except while the pointer is over the tool window, where
+                // the very same wheel is scrolling that window's page.
+                if (!DebugOverlay.PointerOverToolbox)
+                {
+                    float scroll = mouse.scroll.ReadValue().y;
+                    if (Mathf.Abs(scroll) > 0.01f) _speed = Mathf.Clamp(_speed * (1f + scroll * 0.1f), 0.5f, 300f);
+                }
 
                 if (mouse.rightButton.isPressed)
                 {

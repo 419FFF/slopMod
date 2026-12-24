@@ -25,7 +25,7 @@ namespace SlopMod
     {
         public const string PluginGuid = "com.slopmod.plugin";
         public const string PluginName = "SlopMod";
-        public const string PluginVersion = "1.0.0";
+        public const string PluginVersion = "1.1.0";
 
         internal static SlopModPlugin Instance { get; private set; }
         internal static ManualLogSource Log { get; private set; }
@@ -51,15 +51,19 @@ namespace SlopMod
 
             AutoSkipCutscenes = Config.Bind(
                 "Extras", "AutoSkipCutscenes", false,
-                "Automatically end every cutscene (same as pressing F4). Also toggled from the in-game EXTRAS menu.");
+                "Automatically end every cutscene, cut episode title cards short the moment they open, trim " +
+                "the sticker book's unlock reveal, and skip the episode-finished screen and its 'you found' " +
+                "pop-up - the same as pressing F4. Also toggled from the in-game EXTRAS menu and the Episode tab.");
 
             ShowThrowWindowIndicator = Config.Bind(
                 "Extras", "ShowThrowWindowIndicator", true,
                 "Show an on-screen indicator while the ~0.4 s throw-detach window is active. Re-throwing " +
                 "during that window is what makes the Episode 4 trash-bag dupe (and its phase skips) work.");
 
-            // Create the Harmony instance and apply every [HarmonyPatch] in this assembly.
-            _harmony = Harmony.CreateAndPatchAll(Assembly.GetExecutingAssembly(), PluginGuid);
+            // Apply slopMod's patches by hand so a hook that moved between game versions is skipped
+            // instead of throwing and taking the whole plugin down (see CompatPatches).
+            _harmony = new Harmony(PluginGuid);
+            Patches.CompatPatches.Install(_harmony);
 
             if (EnableDebugOverlay.Value)
             {

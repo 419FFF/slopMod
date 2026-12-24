@@ -149,22 +149,274 @@ namespace SlopMod
         }
 
         /// <summary>
-        /// Ends the cutscene that is currently playing by invoking the game's own skip logic
-        /// (CinematicManager.SkipCinematic jumps the PlayableDirector to the end of the timeline).
+        /// A skip is wanted: set every frame from the auto-skip toggle by <see cref="ExtrasRuntime"/>.
         /// </summary>
-        internal static void EndCutscene()
-        {
-            GameplayManager gm = GameManager.m_gameplayManager;
-            if (gm == null || gm.m_cinematicManager == null) return;
+        private static bool _autoSkipping;
 
-            if (!gm.m_cinematicManager.IsCinematicPlaying())
+        /// <summary>Until this time a manual skip (F4) is still acting, so the always-on prefixes can help.</summary>
+        private static float _manualSkipUntil;
+
+        private static bool _revealAnnounced;
+
+        /// <summary>Whether the auto-skip toggle is on.</summary>
+        internal static bool AutoSkipping
+        {
+            get { return _autoSkipping; }
+            set { _autoSkipping = value; }
+        }
+
+        /// <summary>
+        /// True while a skip is wanted: the auto-skip toggle is on, or a manual skip was asked for in the
+        /// last couple of seconds. The Harmony prefixes that cut the title card and the sticker book reveal
+        /// read this, so a skip asked for while one of those is already up still cuts it.
+        /// </summary>
+        internal static bool Skipping
+        {
+            get { return _autoSkipping || Time.unscaledTime <= _manualSkipUntil; }
+        }
+
+        /// <summary>
+        /// Ends whatever is on: the cutscene, the episode-finished screen, or its "you found a piece of the
+        /// map" pop-up. Returns false when there was nothing it could end - a title card or a sticker book
+        /// reveal is cut from inside the game's own code, which this only arms.
+        /// </summary>
+        internal static bool SkipPresentation()
+        {
+            _manualSkipUntil = Time.unscaledTime + 2f;
+
+            GameplayManager gm = GameManager.m_gameplayManager;
+            if (gm == null) return false;
+
+            if (gm.m_cinematicManager != null && gm.m_cinematicManager.IsCinematicPlaying())
             {
-                if (SlopModPlugin.Log != null) SlopModPlugin.Log.LogInfo("No cutscene is playing.");
+                gm.m_cinematicManager.SkipCinematic();
+                LogInfo("Cutscene skipped.");
+                return true;
+            }
+
+            if (IsStickerRevealOn())
+            {
+                if (!_revealAnnounced)
+                {
+                    _revealAnnounced = true;
+                    LogInfo("Sticker book reveal: skipping.");
+                }
+                return true;
+            }
+            _revealAnnounced = false;
+
+            return SkipEndScreen();
+        }
+
+        /// <summary>
+        /// The feedback when a skip was asked for and nothing was there to end. A title card is the one
+        /// thing that cannot be cut once it has opened, so it says why instead of looking like a dead key.
+        /// </summary>
+        internal static void ReportNothingToSkip()
+        {
+            if (IsIntroOn())
+            {
+                LogInfo("Title card: a card that is already playing has to finish - the auto-skip toggle cuts " +
+                        "title cards the moment they open.");
                 return;
             }
 
-            gm.m_cinematicManager.SkipCinematic();
-            if (SlopModPlugin.Log != null) SlopModPlugin.Log.LogInfo("Cutscene skipped.");
+            LogInfo("Nothing to skip (no cutscene, title card, sticker book reveal or finished screen is up).");
+        }
+
+        // --- episode title card (the narrated "Episode N: ..." splash) ---
+
+        internal static bool IsIntroOn()
+        {
+            GameplayManager gm = GameManager.m_gameplayManager;
+            return gm != null && gm.m_episodeIntroController != null && gm.m_episodeIntroController.IsOnIntro();
+        }
+
+        // --- sticker book reveal (the "here is your new sticker" sequence) ---
+
+        private static float _revealSeenUntil;
+
+        /// <summary>
+        /// Reports that the sticker book's unlock reveal is on screen. The prefix that trims the reveal's
+        /// own waits calls this every time it runs, which is how the polling loop and the F1 monitor know
+        /// it is there.
+        /// </summary>
+        internal static void NoteStickerReveal()
+        {
+            _revealSeenUntil = Time.unscaledTime + 0.5f;
+        }
+
+        internal static bool IsStickerRevealOn()
+        {
+            return Time.unscaledTime < _revealSeenUntil;
+        }
+
+        /// <summary>
+        /// Silences whatever is being narrated: the voice line and the subtitle that goes with it. The game
+        /// starts both just before the waits the skipper trims, so they have to be stopped or they keep
+        /// talking over the gameplay that carries on.
+        /// </summary>
+        internal static void StopNarration()
+        {
+            try
+            {
+                GameplayManager gm = GameManager.m_gameplayManager;
+                SubtitleManager subtitles = gm != null ? gm.m_subtitleManager : null;
+                if (subtitles != null) subtitles.StopPlayingText();
+
+                AudioManager audio = GameManager.m_audioManager;
+                if (audio != null) audio.StopAllVoiceOverInstances();
+            }
+            catch (Exception e)
+            {
+                LogWarning("Stopping the narration failed: " + e.Message);
+            }
+        }
+
+        // --- episode-finished screen (the unlock screen with the Continue button, and its pop-up) ---
+
+        private static bool _endScreenFired;
+        private static bool _popUpFired;
+
+        /// <summary>True while any part of the episode-finished flow is up and the game is listening for it.</summary>
+        internal static bool IsEndScreenOpen()
+        {
+            return IsEndMenuOpen(FindEndEpisodeMenu()) || IsRewardPopUpOpen();
+        }
+
+        /// <summary>True while anything the skipper can end is on screen (keeps the polling loop idle).</summary>
+        internal static bool IsPresentationOn()
+        {
+            return IsCutscenePlaying() || IsIntroOn() || IsEndScreenOpen() || IsStickerRevealOn();
+        }
+
+        /// <summary>Short label for the F1 monitor's presentation line.</summary>
+        internal static string DescribePresentation()
+        {
+            if (IsCutscenePlaying()) return "PLAYING";
+            if (IsIntroOn()) return "title card";
+            if (IsEndScreenOpen()) return "episode-finished screen";
+            if (IsStickerRevealOn()) return "sticker book reveal";
+            return "none";
+        }
+
+        /// <summary>
+        /// Ends the episode-finished flow: the unlock screen, or the "you found a piece of the map" pop-up
+        /// that follows it. Whichever is up is left through the game's own menu exit - exactly the call its
+        /// own Continue / close path finishes with - after the waiting (the animation coroutines) has been
+        /// stopped and the narration silenced, so the episode carries on as if the screen had been played
+        /// through and dismissed.
+        /// </summary>
+        internal static bool SkipEndScreen()
+        {
+            EndEpisodeMenuController menu = FindEndEpisodeMenu();
+
+            if (IsEndMenuOpen(menu))
+            {
+                if (!_endScreenFired && FinishMenu(menu, "Episode-finished screen")) _endScreenFired = true;
+                return true;
+            }
+            _endScreenFired = false;
+
+            Component popUp = FindRewardPopUp(menu);
+            if (popUp != null && popUp.gameObject.activeInHierarchy)
+            {
+                if (!_popUpFired && FinishMenu(popUp, "You-found pop-up"))
+                {
+                    _popUpFired = true;
+                    RestoreGameplayUI();
+                }
+                return true;
+            }
+            _popUpFired = false;
+
+            return false;
+        }
+
+        /// <summary>
+        /// Leaves a menu the way the game does. Each of these screens ends its own Continue / close path
+        /// with its (protected) <c>ExitMenu</c>, which fires the state machine's exit trigger, and then
+        /// runs the rest of its teardown in <c>OnCloseMenu</c> - so that is the call made here, with the
+        /// screen's own timers stopped first. Returns true once the screen has been asked to leave.
+        ///
+        /// Older builds (0.23.2 - 1.0.6) have no state-machine menus: there the press goes to the game's
+        /// own close handler, and only once the game has finished its open animation and attached it - so
+        /// nothing is stopped early on those, and this simply retries until the game is ready.
+        /// </summary>
+        private static bool FinishMenu(Component menu, string label)
+        {
+            if (GameReflection.HasMostDerived(menu, "ExitMenu", 0))
+            {
+                StopPresentation(menu);
+                // No arguments: anything after the name is passed to the method, not an argument count.
+                if (!GameReflection.InvokeMostDerived(menu, "ExitMenu")) return false;
+                LogInfo(label + ": skipped - the game carries on as if it had been dismissed.");
+                return true;
+            }
+
+            GameplayManager gm = GameManager.m_gameplayManager;
+            if (gm == null) return false;
+
+            System.Collections.IList attached =
+                GameReflection.GetField(gm.m_episodeManager, "_actionsAttachedToEndMenu") as System.Collections.IList;
+            if (attached == null || attached.Count == 0) return false;
+
+            StopNarration();
+            GameReflection.InvokeQuiet(gm.m_episodeManager, "OnPlayerClosedEndMenu",
+                                       default(UnityEngine.InputSystem.InputAction.CallbackContext));
+            LogInfo(label + ": skipped (this game version's own close path).");
+            return true;
+        }
+
+        /// <summary>
+        /// Ends a presentation's own timers and sound before it is left: its coroutines (the animation and
+        /// voice-over waits) are stopped and the narration is silenced, so nothing is left running or
+        /// waiting behind the skip.
+        /// </summary>
+        private static void StopPresentation(Component menu)
+        {
+            MonoBehaviour behaviour = menu as MonoBehaviour;
+            if (behaviour != null) behaviour.StopAllCoroutines();
+            StopNarration();
+        }
+
+        /// <summary>
+        /// The "you found" pop-up's own close path asks the gameplay UI to re-check whether the HUD should
+        /// be showing; doing it here keeps the HUD right when the pop-up is dismissed early.
+        /// </summary>
+        private static void RestoreGameplayUI()
+        {
+            object ui = GameReflection.GetField(GameManager.m_gameplayManager, "m_gameplayUIController");
+            if (ui != null) GameReflection.InvokeQuiet(ui, "UpdateUIVisibility");
+        }
+
+        private static bool IsEndMenuOpen(EndEpisodeMenuController menu)
+        {
+            return menu != null && menu.gameObject.activeInHierarchy &&
+                   menu.m_state == EnumClass.EndEpisodeMenuState.EndMenu;
+        }
+
+        private static bool IsRewardPopUpOpen()
+        {
+            Component popUp = FindRewardPopUp(FindEndEpisodeMenu());
+            return popUp != null && popUp.gameObject.activeInHierarchy;
+        }
+
+        /// <summary>
+        /// The pop-up that follows the unlock screen ("you found a piece of the map"). It is a field of the
+        /// end screen on newer builds; the pop-up older ones have belongs to the tutorial flow and is left
+        /// alone.
+        /// </summary>
+        private static Component FindRewardPopUp(EndEpisodeMenuController menu)
+        {
+            if (menu == null) return null;
+            return GameReflection.GetField(menu, "_popUpController") as Component;
+        }
+
+        private static EndEpisodeMenuController FindEndEpisodeMenu()
+        {
+            GameplayManager gm = GameManager.m_gameplayManager;
+            return gm != null ? gm.m_endEpisodeMenu : null;
         }
 
         // --- sticker book (feature: open it anywhere) ---
@@ -172,12 +424,19 @@ namespace SlopMod
         internal static bool IsStickerBookOpen()
         {
             GameplayManager gm = GameManager.m_gameplayManager;
-            return gm != null && gm.m_stickerManager != null && gm.m_stickerManager.IsMenuOpen();
+            return gm != null && gm.m_stickerManager != null &&
+                   GameReflection.InvokeBool(gm.m_stickerManager, "IsMenuOpen");
         }
 
         /// <summary>
-        /// Opens (or closes) the sticker book from anywhere using the game's own
-        /// StickerManager.OpenMenu/CloseMenu - normally this is only reachable from the bedroom.
+        /// Opens (or closes) the sticker book from anywhere - normally this is only reachable from the
+        /// bedroom.
+        ///
+        /// The API changed between game versions: 0.23.2-1.0.6 expose
+        /// <c>StickerManager.OpenMenu(int playerId, bool, bool)</c> + <c>CloseMenu()</c>, while
+        /// 1.0.10(65)C replaced them with <c>OpenMenu(PlayerController)</c> and drives closing through
+        /// its menu state machine (there is no CloseMenu). Both are called through reflection so a single
+        /// DLL works on either version.
         /// </summary>
         internal static void ToggleStickerBook()
         {
@@ -188,22 +447,62 @@ namespace SlopMod
                 return;
             }
 
-            if (gm.m_stickerManager.IsMenuOpen())
+            object stickerManager = gm.m_stickerManager;
+
+            if (GameReflection.InvokeBool(stickerManager, "IsMenuOpen"))
             {
-                gm.m_stickerManager.CloseMenu();
-                if (SlopModPlugin.Log != null) SlopModPlugin.Log.LogInfo("Sticker book closed.");
+                if (GameReflection.Has(stickerManager, "CloseMenu", 0))
+                {
+                    GameReflection.Invoke(stickerManager, "CloseMenu");
+                    if (SlopModPlugin.Log != null) SlopModPlugin.Log.LogInfo("Sticker book closed.");
+                }
+                else if (CloseStickerBookMenu(stickerManager))
+                {
+                    if (SlopModPlugin.Log != null) SlopModPlugin.Log.LogInfo("Sticker book closed.");
+                }
+                else if (SlopModPlugin.Log != null)
+                {
+                    SlopModPlugin.Log.LogWarning("Could not close the sticker book - use the in-game back button.");
+                }
                 return;
             }
 
-            PlayerController player = gm.GetFirstPlayerControllerByInputID();
+            PlayerController player = GameReflection.FirstPlayerController();
             if (player == null)
             {
                 if (SlopModPlugin.Log != null) SlopModPlugin.Log.LogWarning("Sticker book unavailable (no active player).");
                 return;
             }
 
-            gm.m_stickerManager.OpenMenu(player.m_inputID, false, false);
+            if (GameReflection.Has(stickerManager, "OpenMenu", 3))
+            {
+                GameReflection.Invoke(stickerManager, "OpenMenu", player.m_inputID, false, false);
+            }
+            else if (GameReflection.Has(stickerManager, "OpenMenu", 1))
+            {
+                GameReflection.Invoke(stickerManager, "OpenMenu", player);
+            }
+            else
+            {
+                if (SlopModPlugin.Log != null) SlopModPlugin.Log.LogWarning("StickerManager.OpenMenu not found on this game version.");
+                return;
+            }
+
             if (SlopModPlugin.Log != null) SlopModPlugin.Log.LogInfo("Sticker book opened.");
+        }
+
+        /// <summary>
+        /// 1.10A and newer have no <c>StickerManager.CloseMenu</c>: the book is a state-machine menu, so it
+        /// is left the way its own back button leaves it.
+        /// </summary>
+        private static bool CloseStickerBookMenu(object stickerManager)
+        {
+            GameObject root = GameReflection.GetField(stickerManager, "_stickerMenu") as GameObject;
+            Type menuType = GameReflection.FindType("StickerBookMenu");
+            if (root == null || menuType == null) return false;
+
+            Component menu = root.GetComponentInChildren(menuType, true);
+            return menu != null && GameReflection.InvokeMostDerived(menu, "ExitMenu");
         }
 
         internal static void Save()
@@ -456,6 +755,11 @@ namespace SlopMod
             if (SlopModPlugin.Log != null) SlopModPlugin.Log.LogInfo(message);
         }
 
+        private static void LogWarning(string message)
+        {
+            if (SlopModPlugin.Log != null) SlopModPlugin.Log.LogWarning(message);
+        }
+
         // --- Episode 4 "throw the trash into the bag" counter (The Creek) ---
 
         private static int _trashBagCount = -1;
@@ -479,9 +783,7 @@ namespace SlopMod
             {
                 _trashBagNextCheck = now + 0.5f;
 
-                TrashBag bag = null;
-                TrashBag[] found = UnityEngine.Object.FindObjectsOfType<TrashBag>(true);
-                if (found != null && found.Length > 0) bag = found[0];
+                TrashBag bag = FindTrashBag();
 
                 if (bag != null)
                 {
@@ -498,6 +800,31 @@ namespace SlopMod
             count = _trashBagCount;
             total = _trashBagTotal;
             return true;
+        }
+
+        /// <summary>
+        /// Sets <c>TrashBag.count</c> by hand (the Episode 4 practice bin). Returns false when not in the
+        /// trash scene or when no bag is loaded. The change is purely in-memory for the current session.
+        /// </summary>
+        internal static bool TrySetTrashCount(int value)
+        {
+            if (!IsTrashScene()) return false;
+
+            TrashBag bag = FindTrashBag();
+            if (bag == null) return false;
+
+            bag.count = Mathf.Max(0, value);
+            _trashBagCount = bag.count;
+            _trashBagTotal = bag.m_trashPoints != null ? bag.m_trashPoints.Length : 0;
+            _trashBagNextCheck = Time.unscaledTime + 0.5f; // keep our cached value for the next poll
+            LogInfo("Trash count set to " + bag.count + " / " + _trashBagTotal + ".");
+            return true;
+        }
+
+        private static TrashBag FindTrashBag()
+        {
+            TrashBag[] found = UnityEngine.Object.FindObjectsOfType<TrashBag>(true);
+            return (found != null && found.Length > 0) ? found[0] : null;
         }
     }
 }

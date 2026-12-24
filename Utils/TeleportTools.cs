@@ -185,6 +185,48 @@ namespace SlopMod
             return 0;
         }
 
+        // --- feature: read / write the player's world position ---
+
+        /// <summary>
+        /// Current world position of the (first) player, which the F1 monitor shows and the Player tab
+        /// edits. The motor's transform is read because <c>KinematicCharacterMotor.SetPosition</c> is
+        /// what the teleport below writes, so "copy current" then "apply" round-trips to the same spot.
+        /// </summary>
+        internal static bool TryGetPlayerPosition(out Vector3 position)
+        {
+            position = Vector3.zero;
+
+            GameplayManager gm = GameManager.m_gameplayManager;
+            if (gm == null) return false;
+
+            PlayerController player = FirstPlayer(gm);
+            if (player == null) return false;
+
+            if (player.m_kinematicCharacterMotor != null)
+            {
+                position = player.m_kinematicCharacterMotor.Transform.position;
+            }
+            else
+            {
+                position = player.transform.position;
+            }
+            return true;
+        }
+
+        /// <summary>Moves the (first) player to a world position typed into the tool window.</summary>
+        internal static bool TrySetPlayerPosition(Vector3 position)
+        {
+            GameplayManager gm = GameManager.m_gameplayManager;
+            if (gm == null) { Warn("Set position: no active gameplay."); return false; }
+
+            PlayerController player = FirstPlayer(gm);
+            if (player == null) { Warn("Set position: no player found."); return false; }
+
+            Teleport(player, position);
+            Info("Moved player to " + position.ToString("0.00") + ".");
+            return true;
+        }
+
         // --- helpers ---
 
         private static int TeleportAllPlayers(GameplayManager gm, Vector3 target)
@@ -220,7 +262,7 @@ namespace SlopMod
 
         private static PlayerController FirstPlayer(GameplayManager gm)
         {
-            PlayerController player = gm.GetFirstPlayerControllerByInputID();
+            PlayerController player = GameReflection.FirstPlayerController();
             if (player != null) return player;
 
             if (gm.m_playerControllers != null)
@@ -249,7 +291,7 @@ namespace SlopMod
         {
             if (player.m_playerMovement != null)
             {
-                player.m_playerMovement.TeleportTo(position, true);
+                GameReflection.TeleportTo(player.m_playerMovement, position);
             }
             else if (player.m_kinematicCharacterMotor != null)
             {
