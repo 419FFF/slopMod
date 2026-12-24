@@ -9,7 +9,7 @@ namespace SlopMod
     /// Small reflection toolkit so slopMod can talk to game code whose members change between game
     /// versions.
     ///
-    /// slopMod is compiled against the 0.23.2 assembly, but it has to keep working on 1.0.10(65)C where
+    /// slopMod is compiled against the 0.20.3.2 assembly, but it has to keep working on 1.0.10(65)C where
     /// some methods were removed or changed signature (e.g. <c>StickerManager.OpenMenu</c> went from
     /// <c>(int,bool,bool)</c> to <c>(PlayerController)</c>) and where <c>MainMenu.Start</c> no longer
     /// exists. Anything that is not guaranteed identical across versions is resolved through here at

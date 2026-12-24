@@ -19,9 +19,9 @@ One `SlopMod.dll` covers every build below.
 
 | Game version | Status |
 | --- | --- |
-| `0.23.2` | ✅ Played |
+| `0.20.3.2` | ✅ Played |
 | `1.0.10 (65)C` | ✅ Played |
-| `0.20.3.2`, `0.20.4`, `1.0.3`, `1.0.5`, `1.0.6` | ⚠️ Not played - checked only that the game code the mod uses is there |
+| `0.20.4`, `1.0.3`, `1.0.5`, `1.0.6` | ⚠️ Not played - checked only that the game code the mod uses is there |
 | `1.10A`, `1.10B`, `1.0.10 (60)C` | ⚠️ Not played - checked only that the game code the mod uses is there |
 
 "Played" does not mean every feature was tried on that version. If something misbehaves, please open an issue
@@ -50,7 +50,7 @@ Speedrunning and practice tools:
 * **Skip cutscenes** (`F4`) - instantly end the story scene that's playing. It also handles the other
   things that stop you playing: **episode title cards** (the narrated "Episode N: ..." splash is cut, with
   its narration, the moment it opens), the **sticker book reveal** ("here is your new sticker" - its waits
-  are trimmed, so the game's own reveal runs through at full speed; on 0.23.2 that is the sticker animation
+  are trimmed, so the game's own reveal runs through at full speed; on 0.20.3.2 that is the sticker animation
   and the voice lines it is held with) and the **episode-finished screen**, together with the "you found a
   piece of the map" pop-up that follows it: their waiting is stopped and they are left through the game's own
   menu exit, so the episode carries on exactly as if each screen had been played through and dismissed. Can

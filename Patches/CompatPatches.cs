@@ -13,7 +13,7 @@ namespace SlopMod.Patches
     /// <c>Start()</c> to the <c>InputMenuStateBase.OnOpenMenu()</c> lifecycle - and a hard attribute
     /// patch would make <c>Harmony.CreateAndPatchAll</c> throw, which stops the whole plugin from
     /// loading. Resolving each target at runtime and tolerating a miss keeps one DLL working on both
-    /// 0.23.2-1.0.6 and 1.0.10(65)C.
+    /// 0.20.3.2-1.0.6 and 1.0.10(65)C.
     /// </summary>
     internal static class CompatPatches
     {
@@ -92,7 +92,7 @@ namespace SlopMod.Patches
         /// wanted: the game's own phase machine then plays the reveal through at full speed and finishes it
         /// exactly as it always does (next menu + <c>StickerManager.UnlockStickerFinished</c>).
         ///
-        /// Older builds (0.23.2 - 1.0.6) reveal the sticker with <c>Sticker.AnimateUnlockSticker</c> and
+        /// Older builds (0.20.3.2 - 1.0.6) reveal the sticker with <c>Sticker.AnimateUnlockSticker</c> and
         /// narrate it with voice lines wrapped in the game's own pause-aware
         /// <c>WaitForSecondsWithPause</c>; both are handled below.
         /// </summary>

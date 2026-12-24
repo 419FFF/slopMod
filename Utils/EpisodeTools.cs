@@ -339,7 +339,7 @@ namespace SlopMod
         /// runs the rest of its teardown in <c>OnCloseMenu</c> - so that is the call made here, with the
         /// screen's own timers stopped first. Returns true once the screen has been asked to leave.
         ///
-        /// Older builds (0.23.2 - 1.0.6) have no state-machine menus: there the press goes to the game's
+        /// Older builds (0.20.3.2 - 1.0.6) have no state-machine menus: there the press goes to the game's
         /// own close handler, and only once the game has finished its open animation and attached it - so
         /// nothing is stopped early on those, and this simply retries until the game is ready.
         /// </summary>
@@ -432,7 +432,7 @@ namespace SlopMod
         /// Opens (or closes) the sticker book from anywhere - normally this is only reachable from the
         /// bedroom.
         ///
-        /// The API changed between game versions: 0.23.2-1.0.6 expose
+        /// The API changed between game versions: 0.20.3.2-1.0.6 expose
         /// <c>StickerManager.OpenMenu(int playerId, bool, bool)</c> + <c>CloseMenu()</c>, while
         /// 1.0.10(65)C replaced them with <c>OpenMenu(PlayerController)</c> and drives closing through
         /// its menu state machine (there is no CloseMenu). Both are called through reflection so a single

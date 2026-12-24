@@ -456,7 +456,7 @@ namespace SlopMod
         }
 
         /// <summary>
-        /// Puts the game's own checkpoint index on a phase. On 0.23.2 - 1.0.6 that index is only a private
+        /// Puts the game's own checkpoint index on a phase. On 0.20.3.2 - 1.0.6 that index is only a private
         /// field; newer builds also expose it as the settable <c>CurrentCheckpoint</c> property.
         /// </summary>
         private static bool SetCurrentPhase(EpisodeManager episodes, int phase)
